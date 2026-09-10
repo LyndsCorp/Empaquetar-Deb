@@ -8,7 +8,7 @@
   "pip": [],
   "size": "357 B",
   "description": "Empaquetar Deb: para crear tu propio .deb fácilmente.",
-  "usage": "Ejecuta 'empaquetar-deb CARPETA'. Mira /usr/share/doc/empaquetar-deb/example/ para ver un ejemplo de .deb para que lo modifiques.",
+  "usage": "Ejecuta 'empaquetar-deb CARPETA'.",
 
   "project": "Lynds Utils",
   "is_open_source": true,

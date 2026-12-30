@@ -2,25 +2,52 @@
 
 set -euo pipefail
 
-die()  { echo "Error: $*" >&2; exit 1; }
-warn() { echo "Aviso: $*" >&2; }
-ok()   { echo "OK: $*"; }
-info() { echo "Info: $*"; }
+# --- color ANSI estable ---
+# Códigos fijos (no dependen del terminal). Se usan solo si la salida es un
+# terminal y NO_COLOR no está definido (https://no-color.org). Con tuberías o
+# redirecciones la salida es texto plano, sin secuencias de escape.
+if [[ -z "${NO_COLOR-}" && -t 1 ]]; then
+    C_OK=$'\e[1;32m'; C_INFO=$'\e[36m'; C_RST=$'\e[0m'
+else
+    C_OK=''; C_INFO=''; C_RST=''
+fi
+if [[ -z "${NO_COLOR-}" && -t 2 ]]; then
+    C_ERR=$'\e[1;31m'; C_WARN=$'\e[1;33m'; C_RST_E=$'\e[0m'
+else
+    C_ERR=''; C_WARN=''; C_RST_E=''
+fi
+
+# Herramientas externas: sin color propio, para salida estable
+export DPKG_COLORS=never
+
+die()  { printf '%s\n' "${C_ERR}Error:${C_RST_E} $*" >&2; exit 1; }
+warn() { printf '%s\n' "${C_WARN}Aviso:${C_RST_E} $*" >&2; }
+ok()   { printf '%s\n' "${C_OK}OK:${C_RST} $*"; }
+info() { printf '%s\n' "${C_INFO}Info:${C_RST} $*"; }
+# Solo imprime si se pasó --verbose
+VERBOSE=0
+vinfo() { if [[ $VERBOSE == 1 ]]; then info "$*"; fi; return 0; }
 
 usage() {
     cat <<EOF
 Uso:
-  $0 init <carpeta> [--edit] [--name <pkg>] [--non-interactive]
+  $0 init <carpeta> [--edit] [--name <pkg>] [--non-interactive] [-v|--verbose]
       Crea esqueleto de paquete Debian.
       --edit             Abre control y copyright con \$EDITOR
       --name <pkg>       Nombre del paquete (evita el prompt interactivo)
       --non-interactive  Falla si falta --name (útil en CI)
 
-  $0 <carpeta> [--lintian] [--strict-name]
+  $0 <carpeta> [--lintian] [--strict-name] [--changelog <archivo>] [-v|--verbose]
       Construye <carpeta>.deb.
       --lintian          Ejecuta lintian al final si está instalado
                          (señal informativa, no certificación)
       --strict-name      Aborta si <carpeta>.deb != Package_Version_Arch.deb
+      --changelog <f>    Usa <f> como usr/share/doc/<pkg>/changelog.Debian.gz
+                         (sustituye al placeholder de init). Si <f> ya acaba
+                         en .gz se copia tal cual; si no, se comprime con gzip -9n.
+
+  Opción global:
+      -v, --verbose      Muestra el detalle de cada paso (y el resumen final)
 
   $0 --help
 EOF
@@ -29,7 +56,7 @@ EOF
 require_tools() {
     local m=() t
     for t in "$@"; do command -v "$t" >/dev/null 2>&1 || m+=("$t"); done
-    ((${#m[@]})) && die "Faltan herramientas: ${m[*]}"
+    if ((${#m[@]})); then die "Faltan herramientas: ${m[*]}"; fi
 }
 
 norm() {
@@ -66,6 +93,7 @@ do_init() {
     fi
     [[ "$app" =~ ^[a-z0-9][a-z0-9+.-]+$ ]] || die "Nombre inválido: '$app'"
 
+    vinfo "Creando esqueleto para '$app' en: $dir"
     mkdir -p "$dir/DEBIAN" "$dir/usr/bin" "$dir/usr/share/doc/$app"
 
     cat > "$dir/DEBIAN/control" <<EOF
@@ -141,11 +169,13 @@ check_debian_metadata() {
 }
 
 do_build() {
-    local dir_arg='' want_lintian=0 strict_name=0
+    local dir_arg='' want_lintian=0 strict_name=0 changelog=''
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --lintian)     want_lintian=1; shift ;;
             --strict-name) strict_name=1; shift ;;
+            --changelog)   [[ $# -ge 2 ]] || die "--changelog requiere un archivo"
+                           changelog="$2"; shift 2 ;;
             -h|--help)     usage; exit 0 ;;
             -*)            die "Opción desconocida: $1" ;;
             *)             [[ -z "$dir_arg" ]] || die "Argumento extra: $1"
@@ -168,8 +198,32 @@ do_build() {
     arch=$(awk -F': *' '/^Architecture:/ {print $2; exit}' "$control")
     [[ -n "$pkg" && -n "$ver" && -n "$arch" ]] \
         || die "control incompleto (Package/Version/Architecture)"
+    # $pkg se usa en rutas: debe cumplir el mismo criterio que init (sin / ni ..)
+    [[ "$pkg" =~ ^[a-z0-9][a-z0-9+.-]+$ && "$pkg" != *..* ]] \
+        || die "Package inválido en control: '$pkg'"
 
+    vinfo "Paquete: $pkg  Versión: $ver  Arquitectura: $arch"
     check_debian_metadata "$dir" || warn "Hay metadatos en DEBIAN/ con permisos incorrectos."
+
+    if [[ -n "$changelog" ]]; then
+        [[ -f "$changelog" ]] || die "No existe el changelog: $changelog"
+        local docdir="$dir/usr/share/doc/$pkg" dest
+        dest="$docdir/changelog.Debian.gz"
+        mkdir -p "$docdir"
+        if [[ "$changelog" == *.gz ]]; then
+            gzip -t -- "$changelog" 2>/dev/null || die "Changelog .gz corrupto: $changelog"
+            cp -- "$changelog" "$dest"
+        else
+            gzip -9nc -- "$changelog" > "$dest"
+        fi
+        # Comprobación orientativa de la cabecera Debian (lintian la exige)
+        local head1
+        head1=$(zcat -- "$dest" | head -n1)
+        if [[ "$head1" != "$pkg ("* || "$head1" != *"; urgency="* ]]; then
+            warn "La primera línea del changelog no parece cabecera Debian: '$head1'"
+        fi
+        vinfo "Changelog Debian: $changelog -> usr/share/doc/$pkg/changelog.Debian.gz"
+    fi
 
     local sums="$dir/DEBIAN/md5sums"
     if [[ ! -e "$sums" ]]; then
@@ -180,10 +234,13 @@ do_build() {
         | LC_ALL=C sort -z \
         | while IFS= read -r -d '' f; do md5sum -- "${f#./}"; done) \
         > "$sums"
+    vinfo "md5sums generado: $(wc -l < "$sums") ficheros"
 
     local out="${dir}.deb"
     [[ -e "$out" ]] && warn "Sobrescribiendo '$out'"
+    vinfo "Construyendo con dpkg-deb..."
     dpkg-deb --build --root-owner-group "$dir" "$out" || die "dpkg-deb falló"
+    vinfo "Tamaño del .deb: $(du -h "$out" | cut -f1)"
 
     # Build OK: el md5sums debe quedarse aunque el script falle después.
     MD5SUMS_TO_CLEAN=''
@@ -201,7 +258,7 @@ do_build() {
         if command -v lintian >/dev/null 2>&1; then
             info "Ejecutando lintian (señal informativa, no certificación)..."
             local lrc=0
-            lintian --no-tag-display-limit "$out" || lrc=$?
+            lintian --color never --no-tag-display-limit "$out" || lrc=$?
             if ((lrc == 0)); then
                 info "lintian terminó con código 0 (informativo)."
             else
@@ -213,6 +270,7 @@ do_build() {
     fi
 
     ok "Hecho: $out"
+    vinfo "Comprueba el contenido con: dpkg-deb -c \"$out\""
 }
 
 parse_init_args() {
@@ -232,6 +290,15 @@ parse_init_args() {
     [[ -n "$dir" ]] || die "Uso: $0 init <carpeta> [--edit] [--name <pkg>] [--non-interactive]"
     do_init "$dir" "$edit" "$name" "$nonint"
 }
+
+ARGS=()
+for a in "$@"; do
+    case "$a" in
+        -v|--verbose) VERBOSE=1 ;;
+        *)            ARGS+=("$a") ;;
+    esac
+done
+set -- "${ARGS[@]+"${ARGS[@]}"}"
 
 case "${1:-}" in
     -h|--help) usage; exit 0 ;;
